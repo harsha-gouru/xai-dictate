@@ -30,6 +30,7 @@ open build/xAIDictate.app
 3. First time you hold Right Option, macOS will prompt:
    - **Accessibility** (to observe the keypress + synthesize `⌘V`) — grant it, then relaunch.
    - **Microphone** (to record) — grant it.
+4. Menu bar → **Settings…** lets you control formatting, HUD, and start-sound behavior.
 
 ## Usage
 

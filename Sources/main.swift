@@ -184,6 +184,48 @@ struct PasteTarget {
     let formattingMode: String
 }
 
+final class AppSettings {
+    static let shared = AppSettings()
+
+    private enum Key {
+        static let enableFormatting = "settings.enableFormatting"
+        static let formattingMode = "settings.formattingMode"
+        static let showHUD = "settings.showHUD"
+        static let playSounds = "settings.playSounds"
+    }
+
+    private let defaults = UserDefaults.standard
+
+    var enableFormatting: Bool {
+        get {
+            if defaults.object(forKey: Key.enableFormatting) == nil { return true }
+            return defaults.bool(forKey: Key.enableFormatting)
+        }
+        set { defaults.set(newValue, forKey: Key.enableFormatting) }
+    }
+
+    var formattingMode: String {
+        get { defaults.string(forKey: Key.formattingMode) ?? "auto" }
+        set { defaults.set(newValue, forKey: Key.formattingMode) }
+    }
+
+    var showHUD: Bool {
+        get {
+            if defaults.object(forKey: Key.showHUD) == nil { return true }
+            return defaults.bool(forKey: Key.showHUD)
+        }
+        set { defaults.set(newValue, forKey: Key.showHUD) }
+    }
+
+    var playSounds: Bool {
+        get {
+            if defaults.object(forKey: Key.playSounds) == nil { return true }
+            return defaults.bool(forKey: Key.playSounds)
+        }
+        set { defaults.set(newValue, forKey: Key.playSounds) }
+    }
+}
+
 // Right Option = 61. To change, pick another keycode from <HIToolbox/Events.h> (e.g. kVK_F13 = 105).
 let HOTKEY_KEYCODE: CGKeyCode = 61
 let STT_URL = URL(string: "https://api.x.ai/v1/stt")!
@@ -301,6 +343,11 @@ final class Dictator: NSObject, NSApplicationDelegate {
     var microphoneAlertVisible = false
     var pendingTarget: PasteTarget?
     var pendingAudioStats: AudioStats?
+    var settingsWindow: NSWindow?
+    var formattingCheckbox: NSButton?
+    var formattingModePopup: NSPopUpButton?
+    var showHUDCheckbox: NSButton?
+    var playSoundsCheckbox: NSButton?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         LOG("INFO", "app_launch", "pid=\(getpid()) bundle=\(Bundle.main.bundlePath)")
@@ -363,6 +410,7 @@ final class Dictator: NSObject, NSApplicationDelegate {
         let m = NSMenu()
         m.addItem(withTitle: "Hold Right Option to dictate", action: nil, keyEquivalent: "")
         m.addItem(.separator())
+        m.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         m.addItem(withTitle: "Set API Key…", action: #selector(promptKey), keyEquivalent: "")
         m.addItem(.separator())
         m.addItem(withTitle: "Show Recent Dictations…", action: #selector(showDictations), keyEquivalent: "d")
@@ -480,6 +528,15 @@ final class Dictator: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func openSettings() {
+        if settingsWindow == nil {
+            buildSettingsWindow()
+        }
+        syncSettingsControls()
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
     @objc func showEvents() {
         let text = EventLog.shared.tail(100)
         let a = NSAlert()
@@ -520,6 +577,120 @@ final class Dictator: NSObject, NSApplicationDelegate {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         }
+    }
+
+    func buildSettingsWindow() {
+        let rect = NSRect(x: 0, y: 0, width: 420, height: 240)
+        let window = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "xAI Dictate Settings"
+        window.center()
+        window.isReleasedWhenClosed = false
+
+        let content = NSView(frame: rect)
+        let stack = NSStackView(frame: NSRect(x: 24, y: 24, width: rect.width - 48, height: rect.height - 48))
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+
+        let intro = NSTextField(labelWithString: "Small native controls for formatting, HUD, and sound behavior.")
+        intro.font = NSFont.systemFont(ofSize: 13)
+        intro.textColor = .secondaryLabelColor
+        intro.maximumNumberOfLines = 2
+        intro.preferredMaxLayoutWidth = rect.width - 48
+        stack.addArrangedSubview(intro)
+
+        let formattingCheckbox = NSButton(checkboxWithTitle: "Enable app-aware formatting before paste", target: self, action: #selector(settingsCheckboxChanged(_:)))
+        formattingCheckbox.tag = 1
+        stack.addArrangedSubview(formattingCheckbox)
+        self.formattingCheckbox = formattingCheckbox
+
+        let modeRow = NSStackView()
+        modeRow.orientation = .horizontal
+        modeRow.alignment = .centerY
+        modeRow.spacing = 10
+        let modeLabel = NSTextField(labelWithString: "Formatting mode:")
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 180, height: 28), pullsDown: false)
+        popup.addItems(withTitles: ["Auto", "Default", "Chat", "Prose", "Code", "Terminal"])
+        popup.target = self
+        popup.action = #selector(settingsFormattingModeChanged(_:))
+        modeRow.addArrangedSubview(modeLabel)
+        modeRow.addArrangedSubview(popup)
+        stack.addArrangedSubview(modeRow)
+        self.formattingModePopup = popup
+
+        let hudCheckbox = NSButton(checkboxWithTitle: "Show floating HUD while recording/transcribing", target: self, action: #selector(settingsCheckboxChanged(_:)))
+        hudCheckbox.tag = 2
+        stack.addArrangedSubview(hudCheckbox)
+        self.showHUDCheckbox = hudCheckbox
+
+        let soundCheckbox = NSButton(checkboxWithTitle: "Play start sound when recording begins", target: self, action: #selector(settingsCheckboxChanged(_:)))
+        soundCheckbox.tag = 3
+        stack.addArrangedSubview(soundCheckbox)
+        self.playSoundsCheckbox = soundCheckbox
+
+        let note = NSTextField(labelWithString: "Auto formatting can be forced to a single mode if you want consistent output across apps.")
+        note.font = NSFont.systemFont(ofSize: 12)
+        note.textColor = .secondaryLabelColor
+        note.maximumNumberOfLines = 2
+        note.preferredMaxLayoutWidth = rect.width - 48
+        stack.addArrangedSubview(note)
+
+        content.addSubview(stack)
+        window.contentView = content
+        settingsWindow = window
+    }
+
+    func syncSettingsControls() {
+        let settings = AppSettings.shared
+        formattingCheckbox?.state = settings.enableFormatting ? .on : .off
+        showHUDCheckbox?.state = settings.showHUD ? .on : .off
+        playSoundsCheckbox?.state = settings.playSounds ? .on : .off
+        let titleByMode = [
+            "auto": "Auto",
+            "default": "Default",
+            "chat": "Chat",
+            "prose": "Prose",
+            "code": "Code",
+            "terminal": "Terminal",
+        ]
+        formattingModePopup?.selectItem(withTitle: titleByMode[settings.formattingMode] ?? "Auto")
+        formattingModePopup?.isEnabled = settings.enableFormatting
+    }
+
+    @objc func settingsCheckboxChanged(_ sender: NSButton) {
+        let settings = AppSettings.shared
+        switch sender.tag {
+        case 1:
+            settings.enableFormatting = sender.state == .on
+        case 2:
+            settings.showHUD = sender.state == .on
+            if sender.state == .off { hud.hide() }
+        case 3:
+            settings.playSounds = sender.state == .on
+        default:
+            break
+        }
+        syncSettingsControls()
+        LOG("INFO", "settings_checkbox_changed", "tag=\(sender.tag) state=\(sender.state.rawValue)")
+    }
+
+    @objc func settingsFormattingModeChanged(_ sender: NSPopUpButton) {
+        let modeByTitle = [
+            "Auto": "auto",
+            "Default": "default",
+            "Chat": "chat",
+            "Prose": "prose",
+            "Code": "code",
+            "Terminal": "terminal",
+        ]
+        let mode = modeByTitle[sender.titleOfSelectedItem ?? "Auto"] ?? "auto"
+        AppSettings.shared.formattingMode = mode
+        LOG("INFO", "settings_formatting_mode", mode)
     }
 
     @objc func revealDB() {
@@ -756,8 +927,12 @@ final class Dictator: NSObject, NSApplicationDelegate {
             engine = eng; file = f; recordingURL = url
             recording = true
             setIcon("rec")
-            NSSound(named: "Tink")?.play()
-            hud.show("Listening…", color: .systemRed)
+            if AppSettings.shared.playSounds {
+                NSSound(named: "Tink")?.play()
+            }
+            if AppSettings.shared.showHUD {
+                hud.show("Listening…", color: .systemRed)
+            }
             LOG("INFO", "rec_start", "sr=\(Int(hw.sampleRate)) ch=\(hw.channelCount) file=\(url.lastPathComponent)")
         } catch {
             LOG("ERROR", "rec_start_failed", "\(error)")
@@ -772,7 +947,9 @@ final class Dictator: NSObject, NSApplicationDelegate {
         engine = nil
         file = nil  // closing the AVAudioFile flushes the WAV header
         setIcon("busy")
-        hud.show("Transcribing…", color: .systemYellow)
+        if AppSettings.shared.showHUD {
+            hud.show("Transcribing…", color: .systemYellow)
+        }
         guard let url = recordingURL else { setIcon("mic"); hud.hide(); return }
         recordingURL = nil
 
@@ -952,7 +1129,11 @@ final class Dictator: NSObject, NSApplicationDelegate {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
 
-        switch target.formattingMode {
+        let settings = AppSettings.shared
+        guard settings.enableFormatting else { return trimmed }
+        let mode = settings.formattingMode == "auto" ? target.formattingMode : settings.formattingMode
+
+        switch mode {
         case "terminal":
             return normalizeInlineWhitespace(asciiPunctuation(trimmed))
         case "code":
@@ -961,7 +1142,7 @@ final class Dictator: NSObject, NSApplicationDelegate {
                 .replacingOccurrences(of: "\r", with: "\n")
         case "chat", "prose", "default":
             let normalized = normalizeSentenceSpacing(trimmed)
-            if target.formattingMode == "chat" || target.formattingMode == "default" {
+            if mode == "chat" || mode == "default" {
                 return collapseBlankLines(normalized)
             }
             return normalized
