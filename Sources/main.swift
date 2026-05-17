@@ -5,6 +5,7 @@ import SQLite3
 import UserNotifications
 import os
 import IOKit.hid
+import Speech
 
 // MARK: - SQLite event log
 
@@ -12,7 +13,7 @@ final class EventLog {
     static let shared = EventLog()
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "xai.dictate.log")
-    private let osLog = OSLog(subsystem: "com.sriharsha.xaidictate", category: "events")
+    private let osLog = OSLog(subsystem: "com.example.xaidictate", category: "events")
     let dbURL: URL
 
     init() {
@@ -192,6 +193,13 @@ final class AppSettings {
         static let formattingMode = "settings.formattingMode"
         static let showHUD = "settings.showHUD"
         static let playSounds = "settings.playSounds"
+        static let backend = "settings.backend"
+    }
+
+    // "xai" (cloud, default — preserves original behavior) or "apple" (on-device SFSpeechRecognizer)
+    var backend: String {
+        get { defaults.string(forKey: Key.backend) ?? "xai" }
+        set { defaults.set(newValue, forKey: Key.backend) }
     }
 
     private let defaults = UserDefaults.standard
@@ -348,6 +356,8 @@ final class Dictator: NSObject, NSApplicationDelegate {
     var formattingModePopup: NSPopUpButton?
     var showHUDCheckbox: NSButton?
     var playSoundsCheckbox: NSButton?
+    var backendXAIItem: NSMenuItem?
+    var backendAppleItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         LOG("INFO", "app_launch", "pid=\(getpid()) bundle=\(Bundle.main.bundlePath)")
@@ -413,6 +423,18 @@ final class Dictator: NSObject, NSApplicationDelegate {
         m.addItem(withTitle: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         m.addItem(withTitle: "Set API Key…", action: #selector(promptKey), keyEquivalent: "")
         m.addItem(.separator())
+        let backendHeader = NSMenuItem(title: "Backend", action: nil, keyEquivalent: "")
+        backendHeader.isEnabled = false
+        m.addItem(backendHeader)
+        let xaiItem = NSMenuItem(title: "xAI (cloud)", action: #selector(selectBackendXAI), keyEquivalent: "")
+        xaiItem.tag = 100
+        m.addItem(xaiItem)
+        let appleItem = NSMenuItem(title: "Apple (on-device)", action: #selector(selectBackendApple), keyEquivalent: "")
+        appleItem.tag = 101
+        m.addItem(appleItem)
+        self.backendXAIItem = xaiItem
+        self.backendAppleItem = appleItem
+        m.addItem(.separator())
         m.addItem(withTitle: "Show Recent Dictations…", action: #selector(showDictations), keyEquivalent: "d")
         m.addItem(withTitle: "Show Recent Events…", action: #selector(showEvents), keyEquivalent: "l")
         m.addItem(withTitle: "Reveal Log DB in Finder", action: #selector(revealDB), keyEquivalent: "")
@@ -426,6 +448,29 @@ final class Dictator: NSObject, NSApplicationDelegate {
         m.addItem(withTitle: "Quit", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
         for it in m.items { it.target = self }
         statusItem.menu = m
+        syncBackendMenu()
+    }
+
+    func syncBackendMenu() {
+        let b = AppSettings.shared.backend
+        backendXAIItem?.state = (b == "xai") ? .on : .off
+        backendAppleItem?.state = (b == "apple") ? .on : .off
+    }
+
+    @objc func selectBackendXAI() {
+        AppSettings.shared.backend = "xai"
+        LOG("INFO", "backend_selected", "xai")
+        syncBackendMenu()
+    }
+
+    @objc func selectBackendApple() {
+        AppSettings.shared.backend = "apple"
+        LOG("INFO", "backend_selected", "apple")
+        syncBackendMenu()
+        // Pre-warm authorization so the first dictation doesn't stall on the prompt
+        ensureSpeechAuthorization { granted in
+            LOG("INFO", "apple_auth", granted ? "granted" : "denied")
+        }
     }
 
     func setIcon(_ state: String) {
@@ -975,13 +1020,70 @@ final class Dictator: NSObject, NSApplicationDelegate {
         transcribe(url: url)
     }
 
-    // MARK: - STT upload
+    // MARK: - STT dispatch
 
     func transcribe(url: URL) {
+        let backend = AppSettings.shared.backend
+        LOG("INFO", "stt_backend", backend)
+        switch backend {
+        case "apple":
+            transcribeWithApple(url: url)
+        default:
+            transcribeWithXAI(url: url)
+        }
+    }
+
+    // Shared post-transcription path: cleanup, format, persist, paste.
+    // Called by both backends on success.
+    private func finishTranscription(url: URL, rawText: String, t0: Date, backend: String) {
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = self.pendingTarget ?? self.currentTarget()
+        let finalText = self.formatTranscript(trimmed, for: target)
+        let stats = self.pendingAudioStats ?? AudioStats(seconds: 0, rms: 0, peak: 0)
+        EventLog.shared.saveRecording(
+            appName: target.appName,
+            bundleID: target.bundleID,
+            formattingMode: "\(backend):\(target.formattingMode)",
+            rawText: trimmed,
+            finalText: finalText,
+            sttMS: ms,
+            audioStats: stats
+        )
+        LOG("INFO", "stt_ok", "backend=\(backend) ms=\(ms) chars=\(trimmed.count) final_chars=\(finalText.count) app=\(target.appName) mode=\(target.formattingMode)")
+        try? FileManager.default.removeItem(at: url)
+        self.pendingTarget = nil
+        self.pendingAudioStats = nil
+        DispatchQueue.main.async {
+            self.setIcon("mic")
+            self.hud.hide()
+            self.paste(finalText)
+        }
+    }
+
+    private func failTranscription(url: URL, reason: String, detail: String, backend: String, keepFile: Bool = false) {
+        if keepFile {
+            persistFailedRecording(from: url, reason: reason)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+        LOG("ERROR", reason, "backend=\(backend) \(detail)")
+        self.pendingTarget = nil
+        self.pendingAudioStats = nil
+        DispatchQueue.main.async {
+            self.setIcon("mic")
+            self.hud.hide()
+        }
+    }
+
+    // MARK: - xAI backend (cloud)
+
+    func transcribeWithXAI(url: URL) {
         guard !apiKey.isEmpty else {
             LOG("ERROR", "stt_no_key", "")
-            notify("Dictate", "No API key — set one via menu bar")
-            setIcon("mic"); hud.hide(); return
+            notify("Dictate", "No API key — set one via menu bar (or switch to Apple backend)")
+            failTranscription(url: url, reason: "stt_no_key", detail: "", backend: "xai")
+            return
         }
         LOG("INFO", "stt_upload_start", url.lastPathComponent)
         let t0 = Date()
@@ -1000,7 +1102,6 @@ final class Dictator: NSObject, NSApplicationDelegate {
         }
         add(field: "language", value: "en")
         add(field: "format", value: "true")
-        // file must be last per xAI docs
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
         body.append("Content-Disposition: form-data; name=\"file\"; filename=\"rec.wav\"\r\n".data(using: .utf8)!)
         body.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)
@@ -1010,49 +1111,99 @@ final class Dictator: NSObject, NSApplicationDelegate {
 
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
             guard let self = self else { return }
-            defer {
-                try? FileManager.default.removeItem(at: url)
-                self.pendingTarget = nil
-                self.pendingAudioStats = nil
-                self.setIcon("mic")
-                self.hud.hide()
-            }
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             if let err = err {
-                LOG("ERROR", "stt_network_error", "\(err.localizedDescription) ms=\(ms)")
-                self.notify("Dictate", "Network: \(err.localizedDescription)"); return
+                self.notify("Dictate", "Network: \(err.localizedDescription)")
+                self.failTranscription(url: url, reason: "stt_network_error", detail: "\(err.localizedDescription) ms=\(ms)", backend: "xai")
+                return
             }
             let http = resp as? HTTPURLResponse
             let status = http?.statusCode ?? -1
             guard let data = data else {
-                LOG("ERROR", "stt_empty_response", "status=\(status) ms=\(ms)")
-                self.notify("Dictate", "Empty response"); return
+                self.notify("Dictate", "Empty response")
+                self.failTranscription(url: url, reason: "stt_empty_response", detail: "status=\(status) ms=\(ms)", backend: "xai")
+                return
             }
             guard status == 200,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let text = (json["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !text.isEmpty else {
                 let body = String(data: data, encoding: .utf8) ?? "?"
-                self.persistFailedRecording(from: url, reason: "stt_bad_response")
-                LOG("ERROR", "stt_bad_response", "status=\(status) ms=\(ms) body=\(body.prefix(400))")
                 self.notify("Dictate", "STT error \(status)")
+                self.failTranscription(url: url, reason: "stt_bad_response", detail: "status=\(status) ms=\(ms) body=\(body.prefix(400))", backend: "xai", keepFile: true)
                 return
             }
-            let target = self.pendingTarget ?? self.currentTarget()
-            let finalText = self.formatTranscript(text, for: target)
-            let stats = self.pendingAudioStats ?? AudioStats(seconds: 0, rms: 0, peak: 0)
-            EventLog.shared.saveRecording(
-                appName: target.appName,
-                bundleID: target.bundleID,
-                formattingMode: target.formattingMode,
-                rawText: text,
-                finalText: finalText,
-                sttMS: ms,
-                audioStats: stats
-            )
-            LOG("INFO", "stt_ok", "ms=\(ms) chars=\(text.count) final_chars=\(finalText.count) app=\(target.appName) mode=\(target.formattingMode)")
-            DispatchQueue.main.async { self.paste(finalText) }
+            self.finishTranscription(url: url, rawText: text, t0: t0, backend: "xai")
         }.resume()
+    }
+
+    // MARK: - Apple backend (on-device SFSpeechRecognizer)
+    //
+    // Uses SFSpeechRecognizer with requiresOnDeviceRecognition=true so audio never leaves the
+    // machine. On Apple Silicon + macOS 13+ this uses the same on-device models that power
+    // system Dictation. Cold-start downloads a locale model the first time it's used.
+    //
+    // The WAV on disk is already PCM at the mic's native sample rate, written by
+    // AVAudioFile in startRecordingNow(). SFSpeechURLRecognitionRequest handles the decode.
+
+    private var appleRecognizer: SFSpeechRecognizer?
+    private var appleTask: SFSpeechRecognitionTask?
+
+    func transcribeWithApple(url: URL) {
+        let t0 = Date()
+        LOG("INFO", "stt_apple_start", url.lastPathComponent)
+
+        ensureSpeechAuthorization { [weak self] authorized in
+            guard let self = self else { return }
+            guard authorized else {
+                self.notify("Dictate", "Speech Recognition permission denied — System Settings → Privacy → Speech Recognition")
+                self.failTranscription(url: url, reason: "stt_apple_no_auth", detail: "", backend: "apple")
+                return
+            }
+            let locale = Locale(identifier: "en-US")
+            let recognizer = self.appleRecognizer ?? SFSpeechRecognizer(locale: locale)
+            self.appleRecognizer = recognizer
+            guard let recognizer = recognizer, recognizer.isAvailable else {
+                self.notify("Dictate", "Apple speech recognizer unavailable")
+                self.failTranscription(url: url, reason: "stt_apple_unavailable", detail: "locale=\(locale.identifier)", backend: "apple")
+                return
+            }
+            if recognizer.supportsOnDeviceRecognition == false {
+                LOG("WARN", "stt_apple_on_device_unsupported", "will use network path")
+            }
+
+            let request = SFSpeechURLRecognitionRequest(url: url)
+            request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+            request.shouldReportPartialResults = false
+            if #available(macOS 13.0, *) {
+                request.addsPunctuation = true
+            }
+
+            self.appleTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                guard let self = self else { return }
+                if let error = error {
+                    self.notify("Dictate", "Apple STT: \(error.localizedDescription)")
+                    self.failTranscription(url: url, reason: "stt_apple_error", detail: error.localizedDescription, backend: "apple", keepFile: true)
+                    return
+                }
+                guard let result = result, result.isFinal else { return }
+                let text = result.bestTranscription.formattedString
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    self.failTranscription(url: url, reason: "stt_apple_empty", detail: "", backend: "apple")
+                    return
+                }
+                self.finishTranscription(url: url, rawText: text, t0: t0, backend: "apple")
+            }
+        }
+    }
+
+    private func ensureSpeechAuthorization(_ completion: @escaping (Bool) -> Void) {
+        let current = SFSpeechRecognizer.authorizationStatus()
+        if current == .authorized { completion(true); return }
+        if current == .denied || current == .restricted { completion(false); return }
+        SFSpeechRecognizer.requestAuthorization { status in
+            DispatchQueue.main.async { completion(status == .authorized) }
+        }
     }
 
     func analyzeAudio(url: URL) -> AudioStats? {

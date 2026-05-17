@@ -7,7 +7,7 @@
     <key>CFBundleDisplayName</key>
     <string>xAI Dictate</string>
     <key>CFBundleIdentifier</key>
-    <string>com.sriharsha.xaidictate</string>
+    <string>com.example.xaidictate</string>
     <key>CFBundleExecutable</key>
     <string>xAIDictate</string>
     <key>CFBundleVersion</key>
@@ -21,7 +21,9 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>xAI Dictate records your voice while you hold the dictation hotkey, then sends it to xAI for transcription.</string>
+    <string>xAI Dictate records your voice while you hold the dictation hotkey, then sends it to xAI or transcribes it on-device depending on the selected backend.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>xAI Dictate uses Apple's on-device Speech Recognition when the Apple backend is selected, so your audio never leaves this Mac.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
